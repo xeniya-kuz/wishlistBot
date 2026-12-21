@@ -121,3 +121,85 @@ def test_bad_date_and_unpair():
     say(A, "/unpair")
     say(B, "/gifts")
     assert any("не в паре" in t for t in texts(B))
+
+
+# ---------- друзья по ссылке /share ----------
+
+F1, F2 = 333, 444  # два друга
+
+
+def say_as(uid, name, text):
+    _uid[0] += 1
+    handlers.handle_update({"message": {"message_id": _uid[0], "chat": {"id": uid, "type": "private"},
+                                        "from": {"id": uid, "first_name": name}, "text": text}})
+
+
+def share_code():
+    say(A, "/share")
+    return texts(A)[-1].split("start=list_")[1].split()[0]
+
+
+def test_friend_joins_and_reserves_anonymously():
+    say(A, "Часы")
+    code = share_code()
+    say_as(F1, "Маша", f"/start list_{code}")
+    assert any("Часы" in t for t in texts(F1))           # друг видит список
+    assert any("Маша" in t and "открыл" in t for t in texts(A))  # владельца уведомили о подключении
+    say_as(F2, "Петя", f"/start list_{code}")
+    press(F1, "c:1")                                       # Маша бронирует
+    sent.clear()
+    say_as(F2, "Петя", "/friends")
+    press(F2, "g:%d" % A)
+    assert any("🔒 занято" in t for t in texts(F2))         # другой друг видит «занято»
+    assert not any("Маша" in t for t in texts(F2))         # ...без имени
+    press(F2, "c:1")                                       # Петя не может перебить бронь
+    assert any(s.get("method") == "answerCallbackQuery" and s.get("text") == "Уже занято 🔒" for s in sent)
+    sent.clear()
+    say(A, "/my")
+    press(A, "v:1")
+    assert not any("занято" in t or "беру" in t.lower() or "Маша" in t for t in texts(A))  # владелец не видит
+    press(F1, "c:1")                                       # Маша снимает бронь
+    press(F2, "c:1")                                       # теперь Петя может
+    with db.connect() as c:
+        assert c.one("SELECT claimed_by FROM items WHERE id = 1")["claimed_by"] == F2
+
+
+def test_friend_cannot_see_without_link_and_cannot_edit():
+    say(A, "Часы")
+    say_as(F1, "Маша", "/start list_wrongcode")
+    assert any("недействительна" in t for t in texts(F1))
+    press(F1, "v:1")                                       # без доступа карточка не открывается
+    press(F1, "c:1")
+    press(F1, "dd:1")                                      # и тем более не удаляется
+    with db.connect() as c:
+        row = c.one("SELECT claimed_by FROM items WHERE id = 1")
+    assert row is not None and row["claimed_by"] is None
+
+
+def test_share_reset_revokes_friends_and_releases_claims():
+    say(A, "Часы")
+    code = share_code()
+    say_as(F1, "Маша", f"/start list_{code}")
+    press(F1, "c:1")
+    press(A, "sr")
+    with db.connect() as c:
+        assert c.one("SELECT claimed_by FROM items WHERE id = 1")["claimed_by"] is None
+        assert c.one("SELECT * FROM follows") is None
+    say_as(F1, "Маша", f"/start list_{code}")              # старая ссылка больше не работает
+    assert any("недействительна" in t for t in texts(F1)[-1:])
+    assert share_code() != code
+
+
+def test_unfollow_releases_only_own_claims_and_unpair_keeps_friend_claims():
+    say(A, "Часы")
+    code = share_code()
+    say_as(F1, "Маша", f"/start list_{code}")
+    press(F1, "c:1")
+    pair()
+    say(B, "/unpair")                                      # разрыв пары не снимает бронь друга
+    with db.connect() as c:
+        assert c.one("SELECT claimed_by FROM items WHERE id = 1")["claimed_by"] == F1
+    press(F1, f"uf:{A}")
+    with db.connect() as c:
+        assert c.one("SELECT claimed_by FROM items WHERE id = 1")["claimed_by"] is None
+        assert c.one("SELECT * FROM follows") is None

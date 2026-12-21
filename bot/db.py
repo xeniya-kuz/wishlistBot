@@ -44,6 +44,15 @@ CREATE TABLE IF NOT EXISTS events (
     month     INTEGER NOT NULL,
     UNIQUE (owner_id, kind)
 );
+CREATE TABLE IF NOT EXISTS follows (
+    viewer_id BIGINT NOT NULL,
+    owner_id  BIGINT NOT NULL,
+    PRIMARY KEY (viewer_id, owner_id)
+);
+CREATE TABLE IF NOT EXISTS shares (
+    owner_id BIGINT PRIMARY KEY,
+    code     TEXT NOT NULL UNIQUE
+);
 """
 
 

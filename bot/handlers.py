@@ -18,6 +18,8 @@ HELP = """Это вишлист для двоих 🎁
 /gifts — вишлист партнёра
 /idea — случайная идея подарка
 /invite — пригласить партнёра
+/share — ссылка на мой вишлист для друзей
+/friends — вишлисты друзей
 /birthday 25.03 — мой день рождения
 /anniversary 14.02 — ваша годовщина
 /dates — ближайшие даты
@@ -95,13 +97,17 @@ def card(item: dict, viewer_id: int) -> tuple[str, list]:
              {"text": "⬅️ К списку", "callback_data": "m"}],
         ]
     else:
-        mine = item["claimed_by"] == viewer_id
+        taken = item["claimed_by"]
+        mine = taken == viewer_id
+        back = [{"text": "⬅️ К списку", "callback_data": f"g:{item['owner_id']}"}]
         if mine:
             lines.append("\n✅ Ты отметил(а), что берёшь это (владелец не видит)")
-        kb = [
-            [{"text": "↩️ Передумал(а)" if mine else "🎁 Беру это", "callback_data": f"c:{item['id']}"}],
-            [{"text": "⬅️ К списку", "callback_data": "g"}],
-        ]
+            kb = [[{"text": "↩️ Передумал(а)", "callback_data": f"c:{item['id']}"}], back]
+        elif taken is not None:  # чужая бронь: имя не показываем
+            lines.append("\n🔒 Уже занято: кто-то другой собирается подарить это")
+            kb = [back]
+        else:
+            kb = [[{"text": "🎁 Беру это", "callback_data": f"c:{item['id']}"}], back]
     return "\n".join(lines), kb
 
 
@@ -149,20 +155,108 @@ def show_my(db: Conn, user: dict, chat_id: int) -> None:
     tg.send(chat_id, text + "\n\nНажми на номер, чтобы открыть, изменить или удалить.", list_keyboard(shown))
 
 
-def show_gifts(db: Conn, user: dict, chat_id: int) -> None:
-    partner = partner_of(db, user)
-    if not partner:
-        tg.send(chat_id, "Ты пока не в паре. Отправь /invite, чтобы пригласить партнёра.")
+def can_view(db: Conn, user: dict, owner_id: int) -> bool:
+    """Чужой список видит партнёр и те, кто подключился по ссылке /share."""
+    if user["partner_id"] == owner_id:
+        return True
+    return db.one("SELECT 1 AS x FROM follows WHERE viewer_id = ? AND owner_id = ?",
+                  (user["tg_id"], owner_id)) is not None
+
+
+def show_list_of(db: Conn, user: dict, chat_id: int, owner_id: int) -> None:
+    owner = db.one("SELECT * FROM users WHERE tg_id = ?", (owner_id,))
+    if not owner or owner_id == user["tg_id"] or not can_view(db, user, owner_id):
+        tg.send(chat_id, "Нет доступа к этому списку. Попроси владельца прислать ссылку заново.")
         return
-    items = sorted_items(db, partner["tg_id"])
+    name = owner["name"] or "друг"
+    items = sorted_items(db, owner_id)
     if not items:
-        tg.send(chat_id, f"У {partner['name'] or 'партнёра'} пока пусто 🤷")
+        tg.send(chat_id, f"У {name} пока пусто 🤷")
         return
     shown = items[:MAX_LIST]
-    lines = [item_line(i, n, "✅ беру" if i["claimed_by"] == user["tg_id"] else "")
+    me = user["tg_id"]
+    lines = [item_line(i, n, "✅ беру" if i["claimed_by"] == me else "🔒 занято" if i["claimed_by"] else "")
              for n, i in enumerate(shown, 1)]
-    text = f"Вишлист: {partner['name'] or 'партнёр'} ({len(items)}):\n\n" + "\n".join(lines)
-    tg.send(chat_id, text + "\n\nНажми на номер, чтобы открыть или отметить «Беру это».", list_keyboard(shown))
+    text = f"Вишлист: {name} ({len(items)}):\n\n" + "\n".join(lines)
+    kb = list_keyboard(shown)
+    if user["partner_id"] != owner_id:  # от списка друга можно отписаться
+        kb.append([{"text": "🚪 Отписаться от списка", "callback_data": f"uf:{owner_id}"}])
+    tg.send(chat_id, text + "\n\nНажми на номер, чтобы открыть или отметить «Беру это».", kb)
+
+
+def show_gifts(db: Conn, user: dict, chat_id: int) -> None:
+    if not user["partner_id"]:
+        tg.send(chat_id, "Ты пока не в паре. Отправь /invite, чтобы пригласить партнёра.")
+        return
+    show_list_of(db, user, chat_id, user["partner_id"])
+
+
+def show_friends(db: Conn, user: dict, chat_id: int) -> None:
+    rows = db.all("SELECT u.tg_id, u.name FROM follows f JOIN users u ON u.tg_id = f.owner_id "
+                  "WHERE f.viewer_id = ? ORDER BY u.name", (user["tg_id"],))
+    if not rows:
+        tg.send(chat_id, "Ты пока не подключён ни к одному списку друзей. "
+                         "Попроси друга прислать ссылку из его команды /share.")
+        return
+    kb = [[{"text": f"👤 {r['name'] or 'друг'}", "callback_data": f"g:{r['tg_id']}"}] for r in rows]
+    tg.send(chat_id, "Вишлисты друзей:", kb)
+
+
+# ---------- друзья по ссылке ----------
+
+def do_share(db: Conn, user: dict, chat_id: int) -> None:
+    row = db.one("SELECT code FROM shares WHERE owner_id = ?", (user["tg_id"],))
+    if row:
+        code = row["code"]
+    else:
+        code = secrets.token_urlsafe(8)
+        db.execute("INSERT INTO shares (owner_id, code) VALUES (?, ?)", (user["tg_id"], code))
+    n = db.one("SELECT COUNT(*) AS n FROM follows WHERE owner_id = ?", (user["tg_id"],))["n"]
+    link = f"https://t.me/{tg.bot_username()}?start=list_{code}"
+    tg.send(chat_id,
+            f"Ссылка на твой вишлист для друзей:\n{link}\n\n"
+            "Друг откроет её, увидит список и сможет забронировать подарок. "
+            "Ты брони не видишь, а другие друзья видят только «занято» без имени.\n"
+            f"Сейчас подключено друзей: {n}.\n\n"
+            "Ссылка попала не туда? /share_reset отключит всех и выпустит новую.")
+
+
+def do_share_reset(db: Conn, user: dict, chat_id: int) -> None:
+    tg.send(chat_id, "Сбросить ссылку? Все друзья будут отключены, а их брони сняты. "
+                     "Им нужно будет открыть новую ссылку.",
+            [[{"text": "✅ Да, сбросить", "callback_data": "sr"},
+              {"text": "Отмена", "callback_data": "x"}]])
+
+
+def release_claims(db: Conn, owner_id: int, viewer_id: int | None = None) -> None:
+    """Снимает брони на чужом списке: одного зрителя или всех зрителей-друзей."""
+    if viewer_id is not None:
+        db.execute("UPDATE items SET claimed_by = NULL WHERE owner_id = ? AND claimed_by = ?",
+                   (owner_id, viewer_id))
+    else:
+        db.execute("UPDATE items SET claimed_by = NULL WHERE owner_id = ? AND claimed_by IN "
+                   "(SELECT viewer_id FROM follows WHERE owner_id = ?)", (owner_id, owner_id))
+
+
+def do_follow(db: Conn, user: dict, chat_id: int, code: str) -> None:
+    row = db.one("SELECT owner_id FROM shares WHERE code = ?", (code.strip(),))
+    if not row:
+        tg.send(chat_id, "Ссылка недействительна или была сброшена. Попроси друга прислать новую (/share).")
+        return
+    owner_id = row["owner_id"]
+    if owner_id == user["tg_id"]:
+        tg.send(chat_id, "Это твоя собственная ссылка 🙂 Отправь её друзьям.")
+        return
+    if user["partner_id"] == owner_id or db.one(
+            "SELECT 1 AS x FROM follows WHERE viewer_id = ? AND owner_id = ?", (user["tg_id"], owner_id)):
+        show_list_of(db, user, chat_id, owner_id)
+        return
+    db.execute("INSERT INTO follows (viewer_id, owner_id) VALUES (?, ?)", (user["tg_id"], owner_id))
+    try:
+        tg.send(owner_id, f"👋 {user['name'] or 'Кто-то'} открыл(а) твой вишлист по ссылке.")
+    except RuntimeError:
+        pass  # владелец мог заблокировать бота, друга это не должно ломать
+    show_list_of(db, user, chat_id, owner_id)
 
 
 def show_idea(db: Conn, user: dict, chat_id: int) -> None:
@@ -219,7 +313,8 @@ def do_unpair(db: Conn, user: dict, chat_id: int) -> None:
         return
     me, other = user["tg_id"], partner["tg_id"]
     db.execute("UPDATE users SET partner_id = NULL WHERE tg_id IN (?, ?)", (me, other))
-    db.execute("UPDATE items SET claimed_by = NULL WHERE claimed_by IN (?, ?)", (me, other))
+    db.execute("UPDATE items SET claimed_by = NULL WHERE owner_id IN (?, ?) AND claimed_by IN (?, ?)",
+               (me, other, me, other))
     db.execute("DELETE FROM events WHERE owner_id IN (?, ?) AND kind = 'anniversary'", (me, other))
     tg.send(chat_id, "Пара разорвана. Отметки «беру» сброшены.")
     tg.send(other, f"{user['name'] or 'Партнёр'} разорвал(а) пару.")
@@ -305,7 +400,9 @@ def on_message(db: Conn, msg: dict) -> None:
         if cmd != "/cancel":
             set_state(db, user["tg_id"], None)
         if cmd == "/start":
-            if arg.strip():
+            if arg.strip().startswith("list_"):
+                do_follow(db, user, chat_id, arg.strip()[5:])
+            elif arg.strip():
                 do_join(db, user, chat_id, arg)
             else:
                 tg.send(chat_id, f"Привет, {user['name'] or 'друг'}! 👋\n\n{HELP}")
@@ -317,6 +414,12 @@ def on_message(db: Conn, msg: dict) -> None:
             show_gifts(db, user, chat_id)
         elif cmd == "/idea":
             show_idea(db, user, chat_id)
+        elif cmd == "/share":
+            do_share(db, user, chat_id)
+        elif cmd == "/share_reset":
+            do_share_reset(db, user, chat_id)
+        elif cmd == "/friends":
+            show_friends(db, user, chat_id)
         elif cmd == "/invite":
             do_invite(db, user, chat_id)
         elif cmd == "/join":
@@ -363,22 +466,40 @@ def on_callback(db: Conn, cb: dict) -> None:
     action = parts[0]
     answer = ""
 
-    def item_for(idx: int, owner_only: bool = False, partner_only: bool = False):
+    def item_for(idx: int, owner_only: bool = False, viewer_only: bool = False):
         item = get_item(db, int(parts[idx]))
         if not item:
             return None
-        if owner_only and item["owner_id"] != uid:
-            return None
-        if partner_only and item["owner_id"] != user["partner_id"]:
-            return None
-        if not owner_only and not partner_only and item["owner_id"] not in (uid, user["partner_id"]):
-            return None
-        return item
+        is_owner = item["owner_id"] == uid
+        if owner_only:
+            return item if is_owner else None
+        if viewer_only:
+            return item if not is_owner and can_view(db, user, item["owner_id"]) else None
+        return item if is_owner or can_view(db, user, item["owner_id"]) else None
 
     if action == "m":
         show_my(db, user, chat_id)
     elif action == "g":
-        show_gifts(db, user, chat_id)
+        if len(parts) > 1:
+            show_list_of(db, user, chat_id, int(parts[1]))
+        else:
+            show_gifts(db, user, chat_id)
+    elif action == "uf":
+        owner_id = int(parts[1])
+        db.execute("DELETE FROM follows WHERE viewer_id = ? AND owner_id = ?", (uid, owner_id))
+        release_claims(db, owner_id, uid)
+        tg.send(chat_id, "Ты отписался от этого списка. Твои брони в нём сняты.")
+        answer = "Готово"
+    elif action == "sr":
+        release_claims(db, uid)
+        db.execute("DELETE FROM follows WHERE owner_id = ?", (uid,))
+        db.execute("DELETE FROM shares WHERE owner_id = ?", (uid,))
+        try:
+            tg.call("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        except RuntimeError:
+            pass
+        tg.send(chat_id, "Готово: все друзья отключены. Новая ссылка: /share")
+        answer = "Сброшено"
     elif action == "r":
         show_idea(db, user, chat_id)
     elif action == "v":
@@ -418,12 +539,16 @@ def on_callback(db: Conn, cb: dict) -> None:
         except RuntimeError:
             pass
     elif action == "c":
-        item = item_for(1, partner_only=True)
+        item = item_for(1, viewer_only=True)
         if item:
-            new = None if item["claimed_by"] == uid else uid
-            db.execute("UPDATE items SET claimed_by = ? WHERE id = ?", (new, item["id"]))
+            if item["claimed_by"] == uid:
+                db.execute("UPDATE items SET claimed_by = NULL WHERE id = ? AND claimed_by = ?", (item["id"], uid))
+                answer = "Отметка снята"
+            else:  # условный UPDATE: двое одновременно не займут один подарок
+                took = db.execute("UPDATE items SET claimed_by = ? WHERE id = ? AND claimed_by IS NULL",
+                                  (uid, item["id"])).rowcount
+                answer = "Отмечено 🎁" if took else "Уже занято 🔒"
             edit_card(msg, get_item(db, item["id"]), uid)
-            answer = "Отмечено 🎁" if new else "Отметка снята"
 
     tg.answer_callback(cb["id"], answer)
 

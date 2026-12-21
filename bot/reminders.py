@@ -9,7 +9,7 @@ REMIND_DAYS = (14, 3, 0)
 
 
 def today_local() -> date:
-    offset = float(os.environ.get("TZ_OFFSET_HOURS", "3"))  # по умолчанию Москва
+    offset = float(os.environ.get("TZ_OFFSET_HOURS", "9"))  # по умолчанию Токио (UTC+9)
     return (datetime.now(timezone.utc) + timedelta(hours=offset)).date()
 
 
