@@ -16,17 +16,22 @@ def env(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("path", ["/api/webhook", "/", "/api/index"])
 def test_webhook_any_path(path):
-    from api.webhook import app
+    from app import app
     c = TestClient(app)
     assert c.post(path, json={}).status_code == 403
     ok = c.post(path, json={"update_id": 1}, headers={"X-Telegram-Bot-Api-Secret-Token": "s3"})
     assert ok.status_code == 200
 
 
-@pytest.mark.parametrize("path", ["/api/cron", "/", "/api/index"])
-def test_cron_any_path(path):
-    from api.cron import app
+@pytest.mark.parametrize("path", ["/api/cron", "/cron"])
+def test_cron(path):
+    from app import app
     c = TestClient(app)
     assert c.get(path).status_code == 401
     r = c.get(path, headers={"Authorization": "Bearer c3"})
     assert r.status_code == 200 and r.json() == {"sent": 0}
+
+
+def test_health_does_not_run_cron():
+    from app import app
+    assert TestClient(app).get("/").json() == {"ok": True}
