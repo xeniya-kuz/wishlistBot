@@ -1,0 +1,10 @@
+.venv
+tests
+*.db
+.env
+__pycache__
+node_modules
+package.json
+package-lock.json
+.env.local
+.pytest_cache

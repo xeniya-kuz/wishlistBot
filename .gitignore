@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.db
+.vercel/
+
+.vercel
+!.env.example
+
+# добавлено: секреты Vercel и локальные npm-файлы
+.env.local
+.env.*.local
+node_modules/
+package.json
+package-lock.json
+.pytest_cache/
