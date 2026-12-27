@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS shares (
     owner_id BIGINT PRIMARY KEY,
     code     TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS purchases (
+    id       {pk},
+    owner_id BIGINT NOT NULL,
+    title    TEXT NOT NULL,
+    done     INTEGER NOT NULL DEFAULT 0
+);
 """
 
 

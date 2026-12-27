@@ -203,3 +203,45 @@ def test_unfollow_releases_only_own_claims_and_unpair_keeps_friend_claims():
     with db.connect() as c:
         assert c.one("SELECT claimed_by FROM items WHERE id = 1")["claimed_by"] is None
         assert c.one("SELECT * FROM follows") is None
+
+
+# ---------- покупки ----------
+
+def purchases():
+    with db.connect() as c:
+        return [(r["title"], r["done"]) for r in c.all("SELECT * FROM purchases ORDER BY id")]
+
+
+def test_shopping_is_shared_in_pair_and_separate_from_wishlist():
+    pair()
+    say(A, "/buy\nСапоги\nКастрюля")
+    assert purchases() == [("Сапоги", 0), ("Кастрюля", 0)]
+    press(B, "bt:2")                                       # партнёр отмечает купленное
+    assert purchases()[1] == ("Кастрюля", 1)
+    sent.clear()
+    say(B, "/gifts")
+    say(B, "/idea")
+    assert not any("Сапоги" in t or "Кастрюля" in t for t in texts(B))
+    press(A, "bc")
+    assert purchases() == [("Сапоги", 0)]
+
+
+def test_shopping_add_by_button_then_back_to_wishlist():
+    press(A, "ba")
+    say(A, None, photo=[{"file_id": "p"}])                 # без подписи: переспросить
+    say(A, "Чайник")
+    say(A, "Часы")                                         # следующее сообщение снова подарок
+    assert purchases() == [("Чайник", 0)]
+    with db.connect() as c:
+        assert [r["title"] for r in c.all("SELECT title FROM items")] == ["Часы"]
+
+
+def test_shopping_hidden_from_strangers():
+    say(A, "/buy Сапоги")
+    code = share_code()
+    say_as(F1, "Маша", f"/start list_{code}")
+    say_as(F1, "Маша", "/shopping")
+    press(F1, "bt:1")
+    press(F1, "bc")
+    assert not any("Сапоги" in str(s) for s in sent if s.get("chat_id") == F1)
+    assert purchases() == [("Сапоги", 0)]

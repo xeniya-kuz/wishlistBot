@@ -23,6 +23,8 @@ HELP = """Это вишлист для двоих 🎁
 /birthday 25.03 — мой день рождения
 /anniversary 14.02 — ваша годовщина
 /dates — ближайшие даты
+/shopping — список покупок (не подарки)
+/buy кастрюля — добавить в покупки
 /unpair — разорвать пару
 /cancel — отменить ввод
 
@@ -200,6 +202,58 @@ def show_friends(db: Conn, user: dict, chat_id: int) -> None:
         return
     kb = [[{"text": f"👤 {r['name'] or 'друг'}", "callback_data": f"g:{r['tg_id']}"}] for r in rows]
     tg.send(chat_id, "Вишлисты друзей:", kb)
+
+
+# ---------- покупки ----------
+# Нужные вещи, не подарки. В паре список общий; друзья по /share его не видят.
+
+def shoppers(user: dict) -> tuple[int, int]:
+    """Чьи покупки доступны пользователю: свои и партнёра."""
+    return user["tg_id"], user["partner_id"] or user["tg_id"]
+
+
+def shopping_view(db: Conn, user: dict) -> tuple[str, list]:
+    items = db.all("SELECT * FROM purchases WHERE owner_id IN (?, ?) ORDER BY done, id", shoppers(user))
+    add = {"text": "➕ Добавить", "callback_data": "ba"}
+    if not items:
+        return "Список покупок пуст. Нажми «Добавить» или напиши: /buy кастрюля", [[add]]
+    left = sum(not i["done"] for i in items)
+    text = "🛒 Покупки" + (" (общие)" if user["partner_id"] else "") + f"\nОсталось купить: {left}"
+    if len(items) > MAX_LIST:
+        text += f"\nПоказаны первые {MAX_LIST} из {len(items)}."
+    text += "\n\nНажми на покупку, чтобы отметить или снять отметку."
+    kb = [[{"text": f"{'✅' if i['done'] else '⬜'} {i['title']}", "callback_data": f"bt:{i['id']}"}]
+          for i in items[:MAX_LIST]]
+    bottom = [add]
+    if left < len(items):
+        bottom.append({"text": "🧹 Убрать купленное", "callback_data": "bc"})
+    return text, kb + [bottom]
+
+
+def show_shopping(db: Conn, user: dict, chat_id: int) -> None:
+    tg.send(chat_id, *shopping_view(db, user))
+
+
+def edit_shopping(db: Conn, user: dict, msg: dict) -> None:
+    text, kb = shopping_view(db, user)
+    try:
+        tg.call("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+                text=text, reply_markup={"inline_keyboard": kb})
+    except RuntimeError:
+        pass  # «message is not modified» и подобное
+
+
+def ask_purchase(db: Conn, user: dict, chat_id: int) -> None:
+    set_state(db, user["tg_id"], "buy")
+    tg.send(chat_id, "Что нужно купить? Можно несколько, каждую вещь с новой строки. Отмена: /cancel")
+
+
+def add_purchases(db: Conn, user: dict, chat_id: int, text: str) -> None:
+    titles = [line.strip()[:60] for line in text.splitlines() if line.strip()]
+    for title in titles:
+        db.execute("INSERT INTO purchases (owner_id, title) VALUES (?, ?)", (user["tg_id"], title))
+    tg.send(chat_id, "Добавлено в покупки 🛒\n" + "\n".join(f"• {t}" for t in titles[:MAX_LIST]),
+            [[{"text": "➕ Ещё", "callback_data": "ba"}, {"text": "🛒 Весь список", "callback_data": "bl"}]])
 
 
 # ---------- друзья по ссылке ----------
@@ -395,7 +449,8 @@ def on_message(db: Conn, msg: dict) -> None:
     text = msg.get("text") or ""
 
     if text.startswith("/"):
-        head, _, arg = text.partition(" ")
+        head, *rest = text.split(maxsplit=1)  # аргумент может начинаться с новой строки
+        arg = rest[0] if rest else ""
         cmd = head.split("@")[0].lower()
         if cmd != "/cancel":
             set_state(db, user["tg_id"], None)
@@ -432,6 +487,13 @@ def on_message(db: Conn, msg: dict) -> None:
             set_event(db, user, chat_id, "anniversary", arg)
         elif cmd == "/dates":
             show_dates(db, user, chat_id)
+        elif cmd == "/shopping":
+            show_shopping(db, user, chat_id)
+        elif cmd == "/buy":
+            if arg.strip():
+                add_purchases(db, user, chat_id, arg)
+            else:
+                ask_purchase(db, user, chat_id)
         elif cmd == "/cancel":
             set_state(db, user["tg_id"], None)
             tg.send(chat_id, "Отменено.")
@@ -448,6 +510,15 @@ def on_message(db: Conn, msg: dict) -> None:
             col = "price" if field == "price" else "title"
             db.execute(f"UPDATE items SET {col} = ? WHERE id = ?", (text[:200], item["id"]))
             send_card(chat_id, get_item(db, item["id"]), user["tg_id"])
+        return
+
+    if state == "buy":
+        answer = (msg.get("text") or msg.get("caption") or "").strip()
+        if not answer:  # фото без подписи не должно уехать в вишлист
+            tg.send(chat_id, "Напиши название покупки текстом. Отмена: /cancel")
+            return
+        set_state(db, user["tg_id"], None)
+        add_purchases(db, user, chat_id, answer)
         return
 
     add_item(db, user, chat_id, msg)
@@ -502,6 +573,19 @@ def on_callback(db: Conn, cb: dict) -> None:
         answer = "Сброшено"
     elif action == "r":
         show_idea(db, user, chat_id)
+    elif action == "bl":
+        show_shopping(db, user, chat_id)
+    elif action == "ba":
+        ask_purchase(db, user, chat_id)
+    elif action == "bt":
+        changed = db.execute("UPDATE purchases SET done = 1 - done WHERE id = ? AND owner_id IN (?, ?)",
+                             (int(parts[1]), *shoppers(user))).rowcount
+        answer = "" if changed else "Этой покупки уже нет в списке"
+        edit_shopping(db, user, msg)
+    elif action == "bc":
+        db.execute("DELETE FROM purchases WHERE done = 1 AND owner_id IN (?, ?)", shoppers(user))
+        edit_shopping(db, user, msg)
+        answer = "Купленное убрано"
     elif action == "v":
         item = item_for(1)
         if item:
